@@ -125,6 +125,9 @@ int main(void)
 	lcd_setup();
 	show_status(STATUS_IDLE);
 	
+	DDRB |= (1 << PB5); //Set PB5(D13) as output for Laser
+	PORTB &= (1 << PB5); //Set PB5(D13) LOW Laser OFF
+
 	while (1) {
 		OCR1A = yawServoMin + ((uint32_t)adc_read(0) * (yawServoMax - yawServoMin)) / 1023;  // Pot A0 determines servo D9 position
 		OCR1B = pitchServoMax + ((uint32_t)adc_read(1) * (pitchServoMin - pitchServoMax)) / 1023;  // Pot A1 determines servo D10 position
