@@ -4,9 +4,10 @@
 /*Imports*/
 #include <avr/io.h>
 #include <stdint.h>
+#include <avr/interrupt.h>
  
 /*Define functions*/
-void T0Delay1ms(void);
+uint32_t millis(void);
 void delayMS(uint16_t ms);
  
 /*Define LCD pins in usage*/
@@ -37,42 +38,53 @@ void delayMS(uint16_t ms);
 /*Define safe delay time for message clearing */
 #define messageDelay 2 //2ms delay 
  
-/*Define placeholder status names, to be customized later on*/
+/*Define timing parameters*/
+#define fireTime 500 //how long the laser stays on when firing (ms)
+#define debounceTime 300 //debounce time for buttons (ms)
+#define switchSettle 20 //delay to allow switch bounce settling (ms)
+
+/*Mode switch on A3 (PC3): open = HIGH = manual, closed to GND = LOW = auto*/
+#define MODE_IS_AUTO() (!(PINC & (1 << PC3)))
+
+/*Define status names*/
 typedef enum {
-	STATUS_IDLE,
-	STATUS_RUNNING,
-	STATUS_ERROR,
-	STATUS_DONE,
+	STATE_MANUAL,
+	STATE_FIRING,
+	STATE_AUTO,
 	STATUS_COUNT
 } status_t;
  
 /*Text for each status to be displayed on the LCD*/ 
 const char *status_text[STATUS_COUNT][2] = {
-	[STATUS_IDLE]    = {"Status:", "Idle"},
-	[STATUS_RUNNING] = {"Status:", "Running"},
-	[STATUS_ERROR]   = {"Status:", "ERROR"},
-	[STATUS_DONE]    = {"Status:", "Done"},
+	[STATE_MANUAL] = {"Mode: Manual", "Ready"},
+	[STATE_AUTO]   = {"Mode: Auto", "Scanning..."},
+	[STATE_FIRING] = {"Mode: Manual", "Firing"},
 };
  
+/*Flags and counters shared between ISRs and main: must be volatile*/
+volatile uint32_t ms_ticks       = 0; // incremented every 1 ms by Timer0
+volatile uint8_t  button_pressed = 0; // set by INT0 (fire button)
+volatile uint8_t  mode_changed   = 0; // set by PCINT1 (mode switch)
+
 /*LCD function definitions, done after defining the enum*/
 void lcd_setup(void);
 void show_status(status_t s);
  
 /*LED states On/Off*/
 typedef enum {
-	off = 0,
-	on  = 1
+		off = 0,
+		on  = 1
 } led_state_t;
  
-/*LED On/Off Pin13*/
-void led(led_state_t state)
+/*Laser On/Off Pin13*/
+void laser(led_state_t state)
 {
 	DDRB |= (1 << PB5); //Set PB5(D13)            
  
 	if (state == on)
-	PORTB |=  (1 << PB5); // LED ON PB5/D13 High
+	PORTB |=  (1 << PB5); // Laser ON PB5/D13 High
 	else
-	PORTB &= ~(1 << PB5); //LED OFF PB5/D13 LOW
+	PORTB &= ~(1 << PB5); //Laser OFF PB5/D13 LOW
 }
  
 /*LCD Pins defined and initialized*/
@@ -103,6 +115,28 @@ uint16_t adc_read(uint8_t channel)
 	return ADC;
 }
  
+/*Manual aiming function*/
+void manual_aiming(void) {
+	OCR1A = yawServoMin + ((uint32_t)adc_read(0) * (yawServoMax - yawServoMin)) / 1023;  // Pot A0 determines servo D9 position
+	OCR1B = pitchServoMin + ((uint32_t)adc_read(1) * (pitchServoMax - pitchServoMin)) / 1023;  // Pot A1 determines servo D10 position
+}
+
+/*Interrupt service routines*/
+ISR(TIMER0_COMPA_vect)
+{
+	ms_ticks++;
+}
+
+ISR(INT0_vect)
+{
+	button_pressed = 1; //Set the button pressed flag
+}
+
+ISR(PCINT1_vect)
+{
+	mode_changed = 1; //Set the mode changed flag
+}
+
 int main(void)
 {
 	/*Pin configuration for servo output*/
@@ -115,51 +149,111 @@ int main(void)
 	ICR1 = 39999; // 40000 ticks x 0.5 us = 20 ms
 	OCR1A = yawServoCentre; //Yaw Servo on D9
 	OCR1B = pitchServoCentre; //Pitch Servo on D10
-	
 	TCCR1A = (1 << COM1A1) | (1 << COM1B1) | (1 << WGM11);  // OC1A + OC1B on
 	TCCR1B = (1 << WGM13) | (1 << WGM12) | (1 << CS11); //Mode 14, prescaler 8
 	
+	/*Timer0: CTC mode, 1 ms tick (16 MHz / 64 = 250 kHz -> 250 counts = 1 ms)*/
+	TCCR0A = (1 << WGM01); //CTC mode
+	TCCR0B = (1 << CS01) | (1 << CS00); //prescaler 64
+	OCR0A = 249; //1 ms tick
+	TIMSK0 = (1 << OCIE0A); //enable Timer0 compare interrupt
+
+	/*Fire Button Setup*/
+	DDRD &= ~(1 << PD2); //Set PD2 as input for Fire Button
+	PORTD |= (1 << PD2); //Enable Pull-up resistor for Fire Button
+	EICRA  =  (1 << ISC01);               // falling edge
+	EIMSK  =  (1 << INT0);
+
+	/*Mode Switch Setup*/
+	DDRC &= ~(1 << PC3); //Set PC3 as input for Mode Switch
+	PORTC |= (1 << PC3); //Enable Pull-up resistor for Mode Switch
+	PCICR  |=  (1 << PCIE1);              // enable port C pin change interrupts
+	PCMSK1 |=  (1 << PCINT11);            // only A3 for now
+
+	laser(off); //Turn off the laser initially
+
+	sei(); //Enable global interrupts
+
 	/*LCD setup*/
 	lcd_setup();
-	show_status(STATUS_IDLE);
 	
-	DDRB |= (1 << PB5); //Set PB5(D13) as output for Laser
-	PORTB &=  ~(1 << PB5); //Set PB5(D13) LOW for Laser OFF at startup
-	//PORTB |=  (1 << PB5); //Set PB5(D13) HIGH for Laser ON (testing only)
- 
+	/*Start in whatever mode is selected*/	
+	status_t state = MODE_IS_AUTO() ? STATE_AUTO : STATE_MANUAL;
+	status_t shown = state;
+	show_status(state);
+
+	uint32_t fire_start = 0;
+	uint32_t last_press = 0;
+
 	while (1) {
-		OCR1A = yawServoMin + ((uint32_t)adc_read(0) * (yawServoMax - yawServoMin)) / 1023;  // Pot A0 determines servo D9 position
-		OCR1B = pitchServoMin + ((uint32_t)adc_read(1) * (pitchServoMax - pitchServoMin)) / 1023;  // Pot A1 determines servo D10 position
-		
-		/*
-		if mode = manual
-			OCR1A = 1000 + ((uint32_t)adc_read(0) * 4000) / 1023;  // Pot A0 determines servo D9 position
-			OCR1B = 1000 + ((uint32_t)adc_read(1) * 4000) / 1023;  // Pot A1 determines servo D10 position
-			send status message on angles of turret
-		else mode = auto
-			while no object <50cm
-				sway OCR1A between 1000 and 4000
-				send status message finding target
-			send status target found
-			fire
-			send status target eliminated
-		*/
+		uint32_t now = millis();
+
+		/*Mode switch moved: settle, then pick manual or auto*/
+		if (mode_changed) {
+			delayMS(switchSettle);
+			mode_changed = 0;
+			laser(off);
+			button_pressed = 0;
+			state = MODE_IS_AUTO() ? STATE_AUTO : STATE_MANUAL;
+		}
+
+		switch (state) {
+
+		case STATE_MANUAL:
+			manual_aiming();
+			if (button_pressed) {
+				button_pressed = 0;
+				if (now - last_press > debounceTime) {
+					last_press = now;
+					laser(on);
+					fire_start = now;
+					state = STATE_FIRING;
+				}
+			}
+			break;
+
+		case STATE_FIRING:
+			manual_aiming();
+			button_pressed = 0; // ignore button presses while firing
+			if (now - fire_start > fireTime) {
+				laser(off);
+				last_press = now;
+				state = STATE_MANUAL;
+			}
+			break;
+
+		case STATE_AUTO:
+			/*TODO*/
+			break;
+
+		default:
+			state = STATE_MANUAL;
+			break;
+		}
+
+		/*Update the LCD if the state has changed*/
+		if (state != shown) {
+			show_status(state);
+			shown = state;
+		}
 	}
 }
  
 /*Delay*/
-void T0Delay1ms(void)
+/*Read the 1 ms counter safely: a 32-bit read takes several instructions,
+  so block interrupts briefly or the ISR could change it halfway through*/
+uint32_t millis(void)
 {
-	TCNT0  = 6;                          // 256 - 6 = 250 ticks x 4 us = 1 ms
-	TCCR0A = 0x00;                       // normal mode
-	TCCR0B = (1 << CS01) | (1 << CS00);  // prescaler 64
-	while (!(TIFR0 & (1 << TOV0))) { }
-	TCCR0B = 0x00;
-	TIFR0  = (1 << TOV0);
+	uint32_t m;
+	uint8_t sreg = SREG;  // remember whether interrupts were on
+	cli();
+	m = ms_ticks;
+	SREG = sreg;          // restore previous interrupt state
+	return m;
 }
  
 void delayMS(uint16_t ms)
 {
-	while (ms--) T0Delay1ms();
+	uint32_t start = millis();
+	while (millis() - start < ms) { }
 }
- 
