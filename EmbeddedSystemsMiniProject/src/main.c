@@ -53,7 +53,7 @@ uint32_t millis(void);
 #define LOCK_CONFIRM    3     // in-range pings in a row needed to lock on
 #define SCAN_STEP       50    // pan step per ping while scanning (~3 degrees)
 #define LOCK_FIRE_TIME  1000  // laser on for 1 s once locked on
-#define HIT_SHOW_TIME   2000  // show "Target down" for 2 s
+#define HIT_SHOW_TIME   2000  //show "Target down" / "Missed!" for 2 s
 #define SKIP_AFTER_HIT  300   // move ~20 degrees past a hit target before scanning again
 #define DIST_SHOW_TIME  250   // ms between distance updates on the LCD
 
@@ -336,13 +336,13 @@ int main(void)
 			}
 			break;
 
-		case STATE_FIRING:
-			aim_from_pots();              // can still aim while firing
-			button_pressed = 0;           // ignore presses mid-shot
-			if (now - fire_start >= fireTime) {
-				laser(off);
-				last_press = now;         // debounce the release too
-				state = STATE_MANUAL;
+			case STATE_FIRING:
+				aim_from_pots();              // can still aim while firing
+				button_pressed = 0;           // ignore presses mid-shot
+				if (now - fire_start >= fireTime) {
+					laser(off);
+					last_press = now;         // debounce the release too
+					state = STATE_MANUAL;
 			}
 			break;
 
@@ -381,20 +381,25 @@ int main(void)
 			}
 			break;
 
-		/*----- AUTO stage 4: locked on, fire, then count the hit -----*/
-		case STATE_LOCKED:
-			button_pressed = 0;
-			if (now - lock_start >= LOCK_FIRE_TIME) {
-				laser(off);
-				score++;
-				hit_start = now;
-				state = STATE_HIT;
+			case STATE_LOCKED:
+				button_pressed = 0;
+				if (now - lock_start >= LOCK_FIRE_TIME) {
+					laser(off);
+					score++;
+					hit_start = now;
+					state = STATE_HIT;
 			}
 			break;
 
 		case STATE_HIT:
 			button_pressed = 0;
-			if (now - hit_start >= HIT_SHOW_TIME) {
+			if (now - hit_start < HIT_SHOW_TIME)
+				break;
+
+			if (!MODE_IS_AUTO()) {
+				last_press = now;
+				state = STATE_MANUAL;
+			} else {
 				/*Move past this target so the scan doesn't lock straight back on*/
 				pan_pos += pan_dir * SKIP_AFTER_HIT;
 				if (pan_pos > yawServoMax) pan_pos = yawServoMax;
