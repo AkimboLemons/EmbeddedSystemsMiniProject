@@ -64,6 +64,12 @@ uint32_t millis(void);
 /*Mode switch on A3 (PC3): open = HIGH = manual, closed to GND = LOW = auto*/
 #define MODE_IS_AUTO() (!(PINC & (1 << PC3)))
 
+/*Serial (USART0 on D0/D1): 9600 baud, 8 data bits, no parity, 1 stop bit*/
+#define BAUD        9600
+#define UBRR_VALUE  ((F_CPU / (16UL * BAUD)) - 1)   // = 103 at 16 MHz
+#define PAN_STEP    100   // serial aim step, ~6 degrees
+#define TILT_STEP   100   // serial aim step
+
 /*Turret states (also used to pick the LCD message)*/
 typedef enum {
 	STATE_MANUAL,
@@ -71,6 +77,8 @@ typedef enum {
 	STATE_FIRING,
 	STATE_LOCKED,    // target found, laser firing
 	STATE_HIT,       // shot finished, showing score
+	STATE_SERIAL,	 // serial control mode 
+	STATE_SERIAL_FIRING, // serial control mode, laser firing
 	STATE_COUNT
 } state_t;
 
@@ -81,6 +89,8 @@ const char *status_text[STATE_COUNT][2] = {
 	[STATE_FIRING]  = {"Mode: Manual", "FIRING!"},
 	[STATE_LOCKED]  = {"Target found!",  "FIRING!"},
 	[STATE_HIT]     = {"Target down!", "Score: "},
+	[STATE_SERIAL]  = {"Mode: Serial", "Ready"},
+	[STATE_SERIAL_FIRING] = {"Mode: Serial", "FIRING!"}
 };
 
 /*Flags and counters shared between ISRs and main: must be volatile*/
@@ -91,6 +101,8 @@ volatile uint8_t  echo_done      = 0;      // set by INT1 when an echo pulse end
 volatile uint16_t echo_ticks     = 0;      // echo pulse length in 0.5 us ticks
 volatile uint16_t echo_start     = 0;      // TCNT1 at the rising edge
 volatile uint32_t echo_start_ms  = 0;      // ms_ticks at the rising edge
+volatile char     rx_char        = 0;      // last character received over serial
+volatile uint8_t  rx_ready       = 0;      // set by USART_RX when a character arrives
 
 #define ECHO_TOO_LONG 0xFFFF   // marker: pulse longer than one Timer1 cycle = nothing in range
 
@@ -198,6 +210,62 @@ int16_t get_distance(void)
 	/*Sound: 58 us per cm there and back. 1 tick = 0.5 us, so 116 ticks per cm*/
 	return ticks / 116;
 }
+/*9600 baud, 8N1, receive interrupt on so typing never blocks the main loop*/
+void uart_init(void)
+{
+	UBRR0H = (uint8_t)(UBRR_VALUE >> 8);    // baud register is 12 bits: high part
+	UBRR0L = (uint8_t)UBRR_VALUE;           // low part
+	UCSR0B = (1 << RXEN0) | (1 << TXEN0) | (1 << RXCIE0);  // RX, TX, RX interrupt
+	UCSR0C = (1 << UCSZ01) | (1 << UCSZ00); // 8 data bits, no parity, 1 stop bit
+}
+
+/*Send one character (waits ~1 ms at 9600 baud for the buffer to empty)*/
+void uart_tx(char c)
+{
+	while (!(UCSR0A & (1 << UDRE0))) { }
+	UDR0 = c;
+}
+ 
+/*Send a string*/
+void uart_print(const char *s)
+{
+	while (*s)
+		uart_tx(*s++);
+}
+ 
+/*Send a signed number*/
+void uart_number(int16_t n)
+{
+	char buf[7];          // -32768 + end of string
+	itoa(n, buf, 10);
+	uart_print(buf);
+}
+ 
+/*Servo position (Timer1 ticks) to degrees, for readable serial messages*/
+int16_t pan_degrees(uint16_t ticks)
+{
+	return ((int32_t)(ticks - yawServoMin) * 180) / (yawServoMax - yawServoMin);
+}
+ 
+int16_t tilt_degrees(uint16_t ticks)
+{
+	return ((int32_t)ticks - pitchServoCentre) * 90 / (pitchServoMax - pitchServoMin);
+}
+ 
+/*List of keyboard commands*/
+void uart_help(void)
+{
+	uart_print("\r\n--- Turret serial control ---\r\n");
+	uart_print(" p   : switch manual aiming between pots and keyboard\r\n");
+	uart_print(" a/d : pan left/right   (keyboard aiming)\r\n");
+	uart_print(" w/s : tilt up/down     (keyboard aiming)\r\n");
+	uart_print(" c   : centre turret    (keyboard aiming)\r\n");
+	uart_print(" f   : fire             (manual modes)\r\n");
+	uart_print(" i   : status report\r\n");
+	uart_print(" r   : reset score\r\n");
+	uart_print(" h   : this help\r\n");
+	uart_print("Mode switch on the turret chooses manual or auto.\r\n\r\n");
+}
 
 /*---------------- Interrupt service routines: only set flags ----------------*/
 
@@ -237,6 +305,13 @@ ISR(INT1_vect)
 ISR(PCINT1_vect)
 {
 	mode_changed = 1;
+}
+
+/*Serial character received: store it for the main loop*/
+ISR(USART_RX_vect)
+{
+	rx_char  = UDR0;      // reading UDR0 also clears the interrupt
+	rx_ready = 1;
 }
 
 int main(void)
@@ -282,10 +357,15 @@ int main(void)
 	/*Laser off at startup*/
 	laser(off);
 
+	uart_init(); // initialize the USART for serial control
+
 	sei(); // enable interrupts globally (needed before delayMS works)
 
 	/*LCD setup*/
 	lcd_setup();
+
+	uart_print("\r\nAuto turret ready.");
+	uart_help();
 
 	/*Start in whichever mode the switch is set to*/
 	state_t state = MODE_IS_AUTO() ? STATE_AUTO : STATE_MANUAL;
@@ -307,6 +387,11 @@ int main(void)
 	uint8_t  hit_count  = 0;
 	uint16_t score      = 0;
 
+	/*Serial control variables*/
+	uint8_t  keyboard_aim = 0;               // 0 = pots aim in manual, 1 = keyboard aims
+	int16_t  serial_pan   = yawServoCentre;  // keyboard aim positions
+	int16_t  serial_tilt  = pitchServoCentre;
+
 	while (1) {
 		uint32_t now = millis();
 
@@ -318,7 +403,98 @@ int main(void)
 			button_pressed = 0;
 			hit_count = 0;
 			OCR1B = pitchServoCentre;      // level the tilt for scanning
-			state = MODE_IS_AUTO() ? STATE_AUTO : STATE_MANUAL;
+			OCR1B = pitchServoCentre;      // level the tilt for scanning
+			if (MODE_IS_AUTO()) {
+				state = STATE_AUTO;
+				uart_print("Mode: AUTO (scanning)\r\n");
+			} else {
+				state = keyboard_aim ? STATE_SERIAL : STATE_MANUAL;
+				uart_print(keyboard_aim ? "Mode: MANUAL (keyboard aim)\r\n"
+				                        : "Mode: MANUAL (pot aim)\r\n");
+			}
+		}
+
+		/*Serial command received: second way to control the turret*/
+		if (rx_ready) {
+			char c = rx_char;
+			rx_ready = 0;
+			if (c >= 'A' && c <= 'Z') c += 'a' - 'A';   // accept capitals too
+ 
+			uint8_t manual_mode = (state == STATE_MANUAL || state == STATE_SERIAL);
+			uint8_t keyboard    = (state == STATE_SERIAL || state == STATE_SERIAL_FIRING);
+ 
+			switch (c) {
+			case 'p':                                   // toggle pots / keyboard aiming
+				if (!manual_mode) {
+					uart_print("Switch to manual first\r\n");
+				} else if (state == STATE_MANUAL) {
+					keyboard_aim = 1;
+					serial_pan   = OCR1A;               // start from where it is now
+					serial_tilt  = OCR1B;
+					state = STATE_SERIAL;
+					uart_print("Keyboard aiming ON\r\n");
+				} else {
+					keyboard_aim = 0;
+					state = STATE_MANUAL;
+					uart_print("Keyboard aiming OFF (pots)\r\n");
+				}
+				break;
+ 
+			case 'a': case 'd': case 'w': case 's': case 'c':  // keyboard aiming
+				if (!keyboard) {
+					uart_print("Press p in manual mode for keyboard aiming\r\n");
+					break;
+				}
+				if (c == 'a') serial_pan  -= PAN_STEP;
+				if (c == 'd') serial_pan  += PAN_STEP;
+				if (c == 'w') serial_tilt += TILT_STEP;
+				if (c == 's') serial_tilt -= TILT_STEP;
+				if (c == 'c') { serial_pan = yawServoCentre; serial_tilt = pitchServoCentre; }
+ 
+				if (serial_pan  < yawServoMin)   serial_pan  = yawServoMin;   // keep in range
+				if (serial_pan  > yawServoMax)   serial_pan  = yawServoMax;
+				if (serial_tilt < pitchServoMin) serial_tilt = pitchServoMin;
+				if (serial_tilt > pitchServoMax) serial_tilt = pitchServoMax;
+ 
+				uart_print("Pan ");   uart_number(pan_degrees(serial_pan));
+				uart_print(" deg, tilt "); uart_number(tilt_degrees(serial_tilt));
+				uart_print(" deg\r\n");
+				break;
+ 
+			case 'f':                                   // fire, same as the button
+				if (manual_mode)
+					button_pressed = 1;
+				else
+					uart_print("Can't fire now\r\n");
+				break;
+ 
+			case 'i':                                   // status report
+				uart_print("State: ");
+				uart_print(status_text[state][0]);
+				uart_print(" | pan ");  uart_number(pan_degrees(OCR1A));
+				uart_print(" deg | tilt "); uart_number(tilt_degrees(OCR1B));
+				uart_print(" deg | dist ");
+				if (distance < 0) uart_print("---"); else uart_number(distance);
+				uart_print(" cm | score "); uart_number(score);
+				uart_print("\r\n");
+				break;
+ 
+			case 'r':
+				score = 0;
+				uart_print("Score reset\r\n");
+				break;
+ 
+			case 'h': case '?':
+				uart_help();
+				break;
+ 
+			case '\r': case '\n':                     // terminals send these after keys
+				break;
+ 
+			default:
+				uart_print("Unknown command, press h for help\r\n");
+				break;
+			}
 		}
 
 		switch (state) {
@@ -332,17 +508,40 @@ int main(void)
 					laser(on);
 					fire_start = now;
 					state = STATE_FIRING;
+					uart_print("FIRE (pot aim)\r\n");
+				}
+			}
+			break;
+		
+		/*Manual, aimed from the keyboard: same as above but servos follow serial_pan/tilt*/
+		case STATE_SERIAL:
+			OCR1A = serial_pan;
+			OCR1B = serial_tilt;
+			if (button_pressed) {             // 'f' key or the real button
+				button_pressed = 0;
+				if (now - last_press > debounceTime) {
+					last_press = now;
+					laser(on);
+					fire_start = now;
+					state = STATE_SERIAL_FIRING;
+					uart_print("FIRE (keyboard aim)\r\n");
 				}
 			}
 			break;
 
-			case STATE_FIRING:
-				aim_from_pots();              // can still aim while firing
-				button_pressed = 0;           // ignore presses mid-shot
-				if (now - fire_start >= fireTime) {
-					laser(off);
-					last_press = now;         // debounce the release too
-					state = STATE_MANUAL;
+		case STATE_FIRING:
+		case STATE_SERIAL_FIRING:
+			if (state == STATE_FIRING) {
+				aim_from_pots();          // can still aim while firing
+			} else {
+				OCR1A = serial_pan;
+				OCR1B = serial_tilt;
+			}
+			button_pressed = 0;           // ignore presses mid-shot
+			if (now - fire_start >= fireTime) {
+				laser(off);
+				last_press = now;         // debounce the release too
+				state = (state == STATE_FIRING) ? STATE_MANUAL : STATE_SERIAL;
 			}
 			break;
 
@@ -360,6 +559,11 @@ int main(void)
 						lock_start = now;
 						laser(on);
 						state = STATE_LOCKED;
+						uart_print("Target locked: ");
+						uart_number(distance);
+						uart_print(" cm at pan ");
+						uart_number(pan_degrees(pan_pos));
+						uart_print(" deg\r\n");
 						break;               // leave the switch: no new ping needed
 					}
 				} else {
@@ -388,6 +592,9 @@ int main(void)
 					score++;
 					hit_start = now;
 					state = STATE_HIT;
+					uart_print("Target down. Score: ");
+					uart_number(score);
+					uart_print("\r\n");
 			}
 			break;
 
@@ -399,6 +606,7 @@ int main(void)
 			if (!MODE_IS_AUTO()) {
 				last_press = now;
 				state = STATE_MANUAL;
+				state = keyboard_aim ? STATE_SERIAL : STATE_MANUAL;
 			} else {
 				/*Move past this target so the scan doesn't lock straight back on*/
 				pan_pos += pan_dir * SKIP_AFTER_HIT;
