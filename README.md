@@ -1,3 +1,5 @@
+main.c can be found in src
+
 https://youtu.be/QAzuZpaKClg?si=lN5yq_2jfEYUNfiA
 
 Using an ATmega328p(Arduino Uno), coded in register-adjacent C code, to create a laser turret capable of two-axis movement. 
